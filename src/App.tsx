@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import scenezLogo from "./assets/scenez_logo.png";
 
 type Edit = { offset: number; before: number; after: number };
 
@@ -839,7 +840,9 @@ export default function App() {
 
       {/* Right panel - All controls */}
       <div style={{ padding: 16, borderLeft: "1px solid rgba(0,0,0,0.1)", overflow: "auto" }}>
-        <h3 style={{ marginTop: 0 }}>PFSRF Editor</h3>
+        <div style={{ display: "flex", justifyContent: "center", marginBottom: 16 }}>
+          <img src={scenezLogo} alt="Scenez Logo" style={{ maxWidth: "100%", height: "auto" }} />
+        </div>
         
         {!buffer && (
           <div style={{ opacity: 0.7, marginBottom: 16, padding: 8, background: "rgba(0,0,0,0.03)", borderRadius: 6 }}>
