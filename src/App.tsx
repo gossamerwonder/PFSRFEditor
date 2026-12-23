@@ -11,6 +11,17 @@ const parseHexByte = (s: string) => {
   return parseInt(clean, 16);
 };
 
+// The file ends with two lines, lower (floor) then upper (wall), each one int32 per column.
+const footerSizeFor = (columns: number) => columns * 2 * 4;
+
+// Fit a horizon line to a new width. New columns repeat the last column's value.
+const fitLineToWidth = (line: number[], columns: number) =>
+  line.length === 0
+    ? line
+    : Array.from({ length: columns }, (_, i) => line[Math.min(i, line.length - 1)]);
+
+const isAllZeros = (line: number[]) => line.every((val) => val === 0);
+
 export default function App() {
   // --- Color palette for 16 unique byte values ---
   const colorPalette = [
@@ -53,7 +64,7 @@ export default function App() {
   const [width, setWidth] = useState(128);
   const [height, setHeight] = useState(96);
   const headerSize = 12; // Always 12 bytes
-  const footerSize = 1024;
+  const footerSize = footerSizeFor(width);
   const bytesPerTile = 1;
 
   // --- Raw file bytes ---
@@ -165,7 +176,7 @@ export default function App() {
     const oldTileCount = oldWidth * oldHeight;
     
     // Calculate new buffer size
-    const newSize = headerSize + newTileCount * bytesPerTile + footerSize;
+    const newSize = headerSize + newTileCount * bytesPerTile + footerSizeFor(newWidth);
     const newBuffer = new Uint8Array(newSize);
     
     // Copy header
@@ -209,20 +220,15 @@ export default function App() {
       }
     }
     
-    // Copy footer
-    const oldFooterStart = headerSize + oldTileCount * bytesPerTile;
-    const newFooterStart = headerSize + newTileCount * bytesPerTile;
-    const footerBytesToCopy = Math.min(footerSize, buffer.length - oldFooterStart);
-    for (let i = 0; i < footerBytesToCopy; i++) {
-      newBuffer[newFooterStart + i] = buffer[oldFooterStart + i];
-    }
-    // Fill any remaining footer bytes with 0x00
-    for (let i = footerBytesToCopy; i < footerSize; i++) {
-      newBuffer[newFooterStart + i] = 0x00;
-    }
+    // Carry both horizon lines along. Saving writes them into the footer.
+    setLowerBoundary(fitLineToWidth(lowerBoundary, newWidth));
+    setUpperBoundary(fitLineToWidth(upperBoundary, newWidth));
     
     setBuffer(newBuffer);
     setSel(new Set()); // Clear selection after resize
+    // Undo steps hold byte offsets into the old layout, so they no longer apply
+    setUndoStack([]);
+    setRedoStack([]);
   }
 
   function updateWidth(newWidth: number) {
@@ -285,7 +291,7 @@ export default function App() {
       // Parse footer boundary data
       const tileCount = widthFromFile * heightFromFile;
       const footerStart = headerSize + tileCount * bytesPerTile;
-      const footerExpectedSize = widthFromFile * 2 * 4; // 2 arrays of width_tiles uint32s
+      const footerExpectedSize = footerSizeFor(widthFromFile);
       
       if (bytes.length >= footerStart + footerExpectedSize) {
         const lower: number[] = [];
@@ -304,12 +310,13 @@ export default function App() {
         setLowerBoundary(lower);
         setUpperBoundary(upper);
         
-        // Check if lower boundary is all zeros (indicates indoor scene)
-        const isAllZeros = lower.every(val => val === 0);
-        setSceneType(isAllZeros ? 'indoor' : 'outdoor');
+        // Check if upper boundary is all zeros (indicates indoor scene)
+        const isIndoor = isAllZeros(upper);
+        setSceneType(isIndoor ? 'indoor' : 'outdoor');
+        if (isIndoor) setActiveBoundary('lower'); // the only line indoor scenes use
         
         // Check if both boundaries are identical (for outdoor scenes with makeIdentical)
-        if (!isAllZeros) {
+        if (!isIndoor) {
           const areIdentical = lower.length === upper.length && lower.every((val, idx) => val === upper[idx]);
           setMakeIdentical(areIdentical);
         } else {
@@ -333,6 +340,11 @@ export default function App() {
     
     // Validate boundary data before saving
     const validationErrors: string[] = [];
+    
+    // The file must be exactly header + tiles + both horizon lines
+    if (buffer.length !== requiredBytes) {
+      validationErrors.push(`The file would be ${buffer.length} bytes, but a ${width}×${height} map must be exactly ${requiredBytes} bytes.`);
+    }
     
     // Check that both boundaries have exactly width values
     if (lowerBoundary.length !== width) {
@@ -364,24 +376,15 @@ export default function App() {
     const view = new DataView(output.buffer);
     
     // Write header values (3 little-endian uint32s: tile size, height, width)
-    if (output.length >= 12) {
-      view.setUint32(0, tileSize, true); // true = little endian
-      view.setUint32(4, height, true);
-      view.setUint32(8, width, true);
-    }
+    view.setUint32(0, tileSize, true); // true = little endian
+    view.setUint32(4, height, true);
+    view.setUint32(8, width, true);
     
-    // Write boundary data to footer
-    const tileCount = width * height;
+    // Write boundary data to footer (the checks above guarantee that it fits)
     const footerStart = headerSize + tileCount * bytesPerTile;
-    if (output.length >= footerStart + width * 2 * 4) {
-      // Write lower boundary
-      for (let i = 0; i < width && i < lowerBoundary.length; i++) {
-        view.setUint32(footerStart + i * 4, lowerBoundary[i], true);
-      }
-      // Write upper boundary
-      for (let i = 0; i < width && i < upperBoundary.length; i++) {
-        view.setUint32(footerStart + (width + i) * 4, upperBoundary[i], true);
-      }
+    for (let i = 0; i < width; i++) {
+      view.setUint32(footerStart + i * 4, lowerBoundary[i], true);
+      view.setUint32(footerStart + (width + i) * 4, upperBoundary[i], true);
     }
     
     const blob = new Blob([output.buffer as ArrayBuffer], { type: "application/octet-stream" });
@@ -436,34 +439,42 @@ export default function App() {
     }
 
     // draw tiles with colors based on byte value (semi-transparent)
+    // Use color palette based on byte value (up to 16 colors)
+    const colorIndexAt = (x: number, y: number) => {
+      const off = buffer ? getOffset(x, y) : null;
+      const v = buffer && off != null && off < buffer.length ? buffer[off] : 0;
+      return v % 16;
+    };
+    // Make tiles semi-transparent when background image is present
+    const alpha = backgroundImage ? 0.6 : 1.0;
+    const alphaHex = Math.round(alpha * 255).toString(16).padStart(2, '0');
+    // Tiles of the same color side by side in a row are filled as one rectangle, which draws the
+    // same pixels: tile by tile, a 240×180 map (43,200 tiles) made every brush stroke lag.
     for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const off = buffer ? getOffset(x, y) : null;
-        const v = buffer && off != null && off < buffer.length ? buffer[off] : 0;
-        // Use color palette based on byte value (up to 16 colors)
-        const colorIndex = v % 16;
-        // Make tiles semi-transparent when background image is present
-        const alpha = backgroundImage ? 0.6 : 1.0;
-        const color = colorPalette[colorIndex];
-        ctx.fillStyle = color + Math.round(alpha * 255).toString(16).padStart(2, '0');
-        ctx.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
+      let runStart = 0;
+      for (let x = 1; x <= width; x++) {
+        if (x < width && colorIndexAt(x, y) === colorIndexAt(runStart, y)) continue;
+        ctx.fillStyle = colorPalette[colorIndexAt(runStart, y)] + alphaHex;
+        ctx.fillRect(runStart * tileSize, y * tileSize, (x - runStart) * tileSize, tileSize);
+        runStart = x;
       }
     }
 
-    // grid lines
+    // grid lines: all the vertical lines as one path, then all the horizontal ones. The lines of
+    // one path never overlap, so this draws what one stroke per line drew, much faster.
     ctx.strokeStyle = "rgba(0,0,0,0.2)";
+    ctx.beginPath();
     for (let x = 0; x <= width; x++) {
-      ctx.beginPath();
       ctx.moveTo(x * tileSize + 0.5, 0);
       ctx.lineTo(x * tileSize + 0.5, height * tileSize);
-      ctx.stroke();
     }
+    ctx.stroke();
+    ctx.beginPath();
     for (let y = 0; y <= height; y++) {
-      ctx.beginPath();
       ctx.moveTo(0, y * tileSize + 0.5);
       ctx.lineTo(width * tileSize, y * tileSize + 0.5);
-      ctx.stroke();
     }
+    ctx.stroke();
 
     // selection outline
     if (sel.size > 0) {
@@ -496,31 +507,31 @@ export default function App() {
       const lowerColor = makeIdentical ? "rgba(0,200,0,0.9)" : "rgba(255,0,0,0.9)";
       const upperColor = makeIdentical ? "rgba(0,200,0,0.9)" : "rgba(0,100,255,0.9)";
       
-      // Draw lower boundary points (red dots, or green if identical) - only for outdoor scenes
+      // Draw lower boundary points (red dots, or green if identical)
+      ctx.fillStyle = lowerColor;
+      for (let i = 0; i < lowerBoundary.length && i < width; i++) {
+        const x_pixel = i * tileSize;
+        const y_pixel = lowerBoundary[i];
+        // Skip erased points (negative values)
+        if (y_pixel >= 0) {
+          ctx.beginPath();
+          ctx.arc(x_pixel, y_pixel, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      
+      // Draw upper boundary points (blue dots, or green if identical) - only for outdoor scenes
       if (sceneType === 'outdoor') {
-        ctx.fillStyle = lowerColor;
-        for (let i = 0; i < lowerBoundary.length && i < width; i++) {
+        ctx.fillStyle = upperColor;
+        for (let i = 0; i < upperBoundary.length && i < width; i++) {
           const x_pixel = i * tileSize;
-          const y_pixel = lowerBoundary[i];
+          const y_pixel = upperBoundary[i];
           // Skip erased points (negative values)
           if (y_pixel >= 0) {
             ctx.beginPath();
             ctx.arc(x_pixel, y_pixel, 3, 0, Math.PI * 2);
             ctx.fill();
           }
-        }
-      }
-      
-      // Draw upper boundary points (blue dots, or green if identical)
-      ctx.fillStyle = upperColor;
-      for (let i = 0; i < upperBoundary.length && i < width; i++) {
-        const x_pixel = i * tileSize;
-        const y_pixel = upperBoundary[i];
-        // Skip erased points (negative values)
-        if (y_pixel >= 0) {
-          ctx.beginPath();
-          ctx.arc(x_pixel, y_pixel, 3, 0, Math.PI * 2);
-          ctx.fill();
         }
       }
     }
@@ -582,8 +593,8 @@ export default function App() {
       // Check if clicking near a boundary point
       const clickThreshold = 10; // pixels
       
-      // Check lower boundary (only for outdoor scenes)
-      if (sceneType === 'outdoor' && x < lowerBoundary.length) {
+      // Check lower boundary
+      if (x < lowerBoundary.length) {
         const lowerY = lowerBoundary[x];
         if (Math.abs(my - lowerY) < clickThreshold) {
           setDraggedBoundary({ type: 'lower', index: x });
@@ -591,8 +602,8 @@ export default function App() {
         }
       }
       
-      // Check upper boundary
-      if (x < upperBoundary.length) {
+      // Check upper boundary (only for outdoor scenes)
+      if (sceneType === 'outdoor' && x < upperBoundary.length) {
         const upperY = upperBoundary[x];
         if (Math.abs(my - upperY) < clickThreshold) {
           setDraggedBoundary({ type: 'upper', index: x });
@@ -822,19 +833,22 @@ export default function App() {
     setDraggedBoundary(null);
   }
 
-  const okSize = buffer ? buffer.length >= requiredBytes : true;
+  const okSize = buffer ? buffer.length === requiredBytes : true;
 
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", height: "100vh" }}>
       {/* Left panel - Canvas only */}
-      <div style={{ padding: 16, overflow: "auto", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      {/* The canvas is centred by its auto margins, not by centring the panel: a map larger than
+          the panel (240×180 is 1920×1440) would then overflow to the left and top as well, where
+          it cannot be scrolled to. Auto margins centre a small map and become 0 for a large one. */}
+      <div style={{ padding: 16, overflow: "auto", display: "flex" }}>
         <canvas
           ref={canvasRef}
           onMouseDown={onCanvasMouseDown}
           onMouseMove={onCanvasMouseMove}
           onMouseUp={onCanvasMouseUp}
           onMouseLeave={onCanvasMouseUp}
-          style={{ cursor: "crosshair", border: "1px solid rgba(0,0,0,0.2)", borderRadius: 8 }}
+          style={{ margin: "auto", cursor: "crosshair", border: "1px solid rgba(0,0,0,0.2)", borderRadius: 8 }}
         />
       </div>
 
@@ -991,7 +1005,8 @@ export default function App() {
                   checked={sceneType === 'indoor'}
                   onChange={() => {
                     setSceneType('indoor');
-                    setLowerBoundary(new Array(width).fill(0));
+                    setUpperBoundary(new Array(width).fill(0));
+                    setActiveBoundary('lower'); // the only line indoor scenes use
                     setMakeIdentical(false);
                   }}
                 />
@@ -1007,7 +1022,7 @@ export default function App() {
               </label>
             </div>
             <div style={{ fontSize: 10, opacity: 0.7, lineHeight: 1.4 }}>
-              <strong>Note:</strong> Indoor areas only use the upper (red) horizon. The lower (blue) horizon is used in outdoor scenes to delineate between the walkable area and the fence/background.
+              <strong>Note:</strong> Indoor areas only use the lower (red) horizon, where the floor meets the wall. The upper (blue) horizon is used in outdoor scenes to delineate between the fence/background and the sky.
             </div>
           </div>
           
@@ -1046,8 +1061,12 @@ export default function App() {
                       const checked = e.target.checked;
                       setMakeIdentical(checked);
                       if (checked) {
-                        // Sync lower to upper
-                        setLowerBoundary([...upperBoundary]);
+                        // Sync lower to upper, unless upper was zeroed by "Is Indoors"
+                        if (isAllZeros(upperBoundary)) {
+                          setUpperBoundary([...lowerBoundary]);
+                        } else {
+                          setLowerBoundary([...upperBoundary]);
+                        }
                       }
                     }}
                   />
@@ -1096,21 +1115,11 @@ export default function App() {
           <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
             <label>
               Width{" "}
-              <input
-                type="number"
-                value={width}
-                onChange={(e) => updateWidth(Math.max(1, Number(e.target.value)))}
-                style={{ width: 80 }}
-              />
+              <SizeInput value={width} onCommit={updateWidth} />
             </label>
             <label>
               Height{" "}
-              <input
-                type="number"
-                value={height}
-                onChange={(e) => updateHeight(Math.max(1, Number(e.target.value)))}
-                style={{ width: 80 }}
-              />
+              <SizeInput value={height} onCommit={updateHeight} />
             </label>
             <label>
               Tile Size{" "}
@@ -1122,12 +1131,15 @@ export default function App() {
               />
             </label>
           </div>
+          <div style={{ fontSize: 11, opacity: 0.7, lineHeight: 1.4, marginTop: 8 }}>
+            Width and height change when you press Enter or leave the box. New columns repeat the last point of each horizon.
+          </div>
         </div>
 
         <div style={{ display: "flex", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
           {!okSize && (
             <span style={{ color: "crimson" }}>
-              File too small for {requiredBytes} bytes (needs header+tiles).
+              This file is {buffer?.length} bytes, but a {width}×{height} map must be exactly {requiredBytes} bytes (header, tiles and both horizons). It cannot be saved like this.
             </span>
           )}
         </div>
@@ -1218,6 +1230,33 @@ export default function App() {
         )}
       </div>
     </div>
+  );
+}
+
+// Applies the number on Enter or on leaving the box, not per keystroke: typing "240"
+// would otherwise crop the map to 2 columns, then 24, on the way there.
+function SizeInput(props: { value: number; onCommit: (value: number) => void }) {
+  const [draft, setDraft] = useState<string | null>(null); // null = not being edited
+
+  function commit() {
+    if (draft === null) return;
+    setDraft(null);
+    const value = Math.floor(Number(draft));
+    if (value >= 1 && value !== props.value) props.onCommit(value);
+  }
+
+  return (
+    <input
+      type="number"
+      min={1}
+      value={draft ?? props.value}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") commit();
+      }}
+      style={{ width: 80 }}
+    />
   );
 }
 
