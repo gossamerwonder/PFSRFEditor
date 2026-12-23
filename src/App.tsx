@@ -439,34 +439,42 @@ export default function App() {
     }
 
     // draw tiles with colors based on byte value (semi-transparent)
+    // Use color palette based on byte value (up to 16 colors)
+    const colorIndexAt = (x: number, y: number) => {
+      const off = buffer ? getOffset(x, y) : null;
+      const v = buffer && off != null && off < buffer.length ? buffer[off] : 0;
+      return v % 16;
+    };
+    // Make tiles semi-transparent when background image is present
+    const alpha = backgroundImage ? 0.6 : 1.0;
+    const alphaHex = Math.round(alpha * 255).toString(16).padStart(2, '0');
+    // Tiles of the same color side by side in a row are filled as one rectangle, which draws the
+    // same pixels: tile by tile, a 240×180 map (43,200 tiles) made every brush stroke lag.
     for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x++) {
-        const off = buffer ? getOffset(x, y) : null;
-        const v = buffer && off != null && off < buffer.length ? buffer[off] : 0;
-        // Use color palette based on byte value (up to 16 colors)
-        const colorIndex = v % 16;
-        // Make tiles semi-transparent when background image is present
-        const alpha = backgroundImage ? 0.6 : 1.0;
-        const color = colorPalette[colorIndex];
-        ctx.fillStyle = color + Math.round(alpha * 255).toString(16).padStart(2, '0');
-        ctx.fillRect(x * tileSize, y * tileSize, tileSize, tileSize);
+      let runStart = 0;
+      for (let x = 1; x <= width; x++) {
+        if (x < width && colorIndexAt(x, y) === colorIndexAt(runStart, y)) continue;
+        ctx.fillStyle = colorPalette[colorIndexAt(runStart, y)] + alphaHex;
+        ctx.fillRect(runStart * tileSize, y * tileSize, (x - runStart) * tileSize, tileSize);
+        runStart = x;
       }
     }
 
-    // grid lines
+    // grid lines: all the vertical lines as one path, then all the horizontal ones. The lines of
+    // one path never overlap, so this draws what one stroke per line drew, much faster.
     ctx.strokeStyle = "rgba(0,0,0,0.2)";
+    ctx.beginPath();
     for (let x = 0; x <= width; x++) {
-      ctx.beginPath();
       ctx.moveTo(x * tileSize + 0.5, 0);
       ctx.lineTo(x * tileSize + 0.5, height * tileSize);
-      ctx.stroke();
     }
+    ctx.stroke();
+    ctx.beginPath();
     for (let y = 0; y <= height; y++) {
-      ctx.beginPath();
       ctx.moveTo(0, y * tileSize + 0.5);
       ctx.lineTo(width * tileSize, y * tileSize + 0.5);
-      ctx.stroke();
     }
+    ctx.stroke();
 
     // selection outline
     if (sel.size > 0) {
@@ -830,14 +838,17 @@ export default function App() {
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1fr 400px", height: "100vh" }}>
       {/* Left panel - Canvas only */}
-      <div style={{ padding: 16, overflow: "auto", display: "flex", alignItems: "center", justifyContent: "center" }}>
+      {/* The canvas is centred by its auto margins, not by centring the panel: a map larger than
+          the panel (240×180 is 1920×1440) would then overflow to the left and top as well, where
+          it cannot be scrolled to. Auto margins centre a small map and become 0 for a large one. */}
+      <div style={{ padding: 16, overflow: "auto", display: "flex" }}>
         <canvas
           ref={canvasRef}
           onMouseDown={onCanvasMouseDown}
           onMouseMove={onCanvasMouseMove}
           onMouseUp={onCanvasMouseUp}
           onMouseLeave={onCanvasMouseUp}
-          style={{ cursor: "crosshair", border: "1px solid rgba(0,0,0,0.2)", borderRadius: 8 }}
+          style={{ margin: "auto", cursor: "crosshair", border: "1px solid rgba(0,0,0,0.2)", borderRadius: 8 }}
         />
       </div>
 
